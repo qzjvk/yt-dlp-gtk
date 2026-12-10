@@ -116,8 +116,11 @@ assets/hicolor-index.theme  index.theme for per-user hicolor installs
 ytdlp_gui/
     __init__.py
     __main__.py       Gtk.Application entry point (main())
-    main_window.py    main window, queue management, UI
-    downloader.py     DownloadWorker / PreviewWorker / PlaylistWorker
+    main_window.py    main window and dialogs
+    download_queue.py DownloadQueue, Task and Status (queue state machine)
+    downloader.py     DownloadWorker / InfoWorker (yt-dlp subprocesses)
+    info.py           typed views of yt-dlp JSON (preview, playlist)
+    options.py        Options model, settings mapping, build_args()
     history.py        persistent download history (JSON, XDG state dir)
     settings.py       INI settings wrapper
 ```

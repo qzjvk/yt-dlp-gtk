@@ -9,6 +9,7 @@ Pausing terminates the yt-dlp process group (yt-dlp keeps its ``.part`` file)
 and resuming simply restarts it, which continues from the partial file.
 """
 
+import json
 import os
 import re
 import shutil
@@ -210,38 +211,40 @@ class DownloadWorker(_ProcessWorker):
         elif self._stop:
             self._emit("finished", "cancelled", "Cancelled")
         elif rc == 0:
-            self._emit("finished", "success", "Completed")
+            self._emit("finished", "completed", "Completed")
         else:
             self._emit("finished", "failed", f"yt-dlp exited with code {rc}")
 
 
-class PreviewWorker(_ProcessWorker):
-    """Fetches metadata for a URL without downloading."""
+class InfoWorker(_ProcessWorker):
+    """Fetches yt-dlp's JSON metadata (``-J``) for a URL without downloading.
+
+    ``finished`` carries (ok, error message, parsed JSON or None).
+    """
 
     __gsignals__ = {
-        "finished": (GObject.SignalFlags.RUN_FIRST, None, (bool, str)),
+        "finished": (GObject.SignalFlags.RUN_FIRST, None, (bool, str, object)),
     }
 
-    def __init__(self, url, cookies="", proxy=""):
+    def __init__(self, url, args, cookies="", proxy="", timeout=120):
         super().__init__()
         self.url = url
+        self.args = args
         self.cookies = cookies
         self.proxy = proxy
+        self.timeout = timeout
 
     def _run(self):
         cmd_prefix = find_ytdlp()
         if not cmd_prefix:
-            self._emit("finished", False, "yt-dlp executable not found")
+            self._emit("finished", False, "yt-dlp executable not found", None)
             return
-        fmt = (
-            "%(title)s|%(uploader)s|%(duration_string)s|%(view_count)s|"
-            "%(like_count)s|%(thumbnail)s|%(id)s"
-        )
-        cmd = cmd_prefix + ["--no-playlist", "--no-warnings", "--print", fmt, self.url]
+        cmd = cmd_prefix + ["--dump-single-json", "--no-warnings", *self.args]
         if self.cookies:
             cmd += ["--cookies", self.cookies]
         if self.proxy:
             cmd += ["--proxy", self.proxy]
+        cmd.append(self.url)
         try:
             out = subprocess.run(
                 cmd,
@@ -249,70 +252,19 @@ class PreviewWorker(_ProcessWorker):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=90,
+                timeout=self.timeout,
             )
         except Exception as exc:
-            self._emit("finished", False, str(exc))
+            self._emit("finished", False, str(exc), None)
             return
         if out.returncode != 0:
-            lines = [l for l in out.stderr.strip().splitlines() if l.strip()]
-            self._emit(
-                "finished",
-                False,
-                lines[-1] if lines else "Failed to fetch info",
-            )
-        else:
-            lines = [l for l in out.stdout.strip().splitlines() if l.strip()]
-            self._emit("finished", True, lines[0] if lines else "")
-
-
-class PlaylistWorker(_ProcessWorker):
-    """Fetches the flat item list of a playlist as JSON."""
-
-    __gsignals__ = {
-        "finished": (GObject.SignalFlags.RUN_FIRST, None, (bool, str, str)),
-    }
-
-    def __init__(self, url, cookies="", proxy=""):
-        super().__init__()
-        self.url = url
-        self.cookies = cookies
-        self.proxy = proxy
-
-    def _run(self):
-        cmd_prefix = find_ytdlp()
-        if not cmd_prefix:
-            self._emit("finished", False, "yt-dlp executable not found", "")
+            lines = [l for l in out.stderr.splitlines() if l.strip()]
+            message = lines[-1] if lines else f"yt-dlp exited with code {out.returncode}"
+            self._emit("finished", False, message, None)
             return
-        cmd = cmd_prefix + [
-            "--flat-playlist",
-            "--dump-single-json",
-            "--no-warnings",
-            self.url,
-        ]
-        if self.cookies:
-            cmd += ["--cookies", self.cookies]
-        if self.proxy:
-            cmd += ["--proxy", self.proxy]
         try:
-            out = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-            )
-        except Exception as exc:
-            self._emit("finished", False, str(exc), "")
+            data = json.loads(out.stdout)
+        except ValueError as exc:
+            self._emit("finished", False, f"Invalid data from yt-dlp: {exc}", None)
             return
-        if out.returncode != 0:
-            lines = [l for l in out.stderr.strip().splitlines() if l.strip()]
-            self._emit(
-                "finished",
-                False,
-                lines[-1] if lines else "Failed to fetch playlist",
-                "",
-            )
-        else:
-            self._emit("finished", True, "", out.stdout)
+        self._emit("finished", True, "", data)

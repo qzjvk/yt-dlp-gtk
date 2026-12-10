@@ -1,12 +1,9 @@
 """Main window for the yt-dlp GUI frontend (GTK 3)."""
 
-import json
 import os
-import shlex
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
 
 import gi
 
@@ -16,67 +13,20 @@ gi.require_version("Pango", "1.0")
 
 from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .downloader import (  # noqa: E402
-    DownloadWorker,
-    PlaylistWorker,
-    PreviewWorker,
-    ytdlp_version,
-)
+from .download_queue import DownloadQueue, Status, status_color  # noqa: E402
+from .downloader import InfoWorker, ytdlp_version  # noqa: E402
 from .history import History  # noqa: E402
-from .settings import Settings  # noqa: E402
-
-RESOLUTIONS = ["2160", "1440", "1080", "720", "576", "480", "360", "240", "144"]
-AUDIO_FORMATS = ["mp3", "m4a", "opus", "aac", "vorbis", "wav", "flac"]
-
-# Semantic status colors, chosen mid-dark so they stay readable on both
-# light and dark system themes.
-STATUS_COLORS = {
-    "pending": "#616161",
-    "starting": "#1565c0",
-    "fetching info": "#1565c0",
-    "downloading": "#c62828",
-    "merging": "#6a1b9a",
-    "extracting audio": "#6a1b9a",
-    "post-processing": "#6a1b9a",
-    "paused": "#ef6c00",
-    "completed": "#2e7d32",
-    "failed": "#b71c1c",
-    "cancelled": "#616161",
-}
-ACTIVE_STATES = (
-    "starting",
-    "fetching info",
-    "downloading",
-    "merging",
-    "extracting audio",
-    "post-processing",
+from .info import VideoInfo, parse_playlist  # noqa: E402
+from .options import (  # noqa: E402
+    AUDIO_FORMATS,
+    DEFAULT_OUTPUT_DIR,
+    DEFAULT_TEMPLATE,
+    RESOLUTIONS,
+    FormatMode,
+    Options,
+    build_args,
 )
-
-# ListStore columns.
-COL_INDEX = 0
-COL_NAME = 1
-COL_STATUS = 2
-COL_COLOR = 3
-COL_PCT = 4
-COL_PCT_TEXT = 5
-COL_SPEED = 6
-COL_ETA = 7
-COL_SIZE = 8
-COL_TASK = 9
-
-
-@dataclass(eq=False)
-class Task:
-    url: str
-    name: str = ""
-    status: str = "pending"
-    pct: float = 0.0
-    speed: str = ""
-    eta: str = ""
-    size: str = ""
-    destination: str = ""
-    worker: DownloadWorker | None = None
-    row: int = -1
+from .settings import Settings  # noqa: E402
 
 
 def open_path(path):
@@ -126,20 +76,53 @@ def _set_combo_text(combo, text):
             return
 
 
+# Option widgets hold their Options field directly. A combo box holds an
+# index when the field is an int and its visible text otherwise.
+# SpinButton subclasses Entry, so it must be checked first.
+
+def _widget_value(widget, like):
+    if isinstance(widget, Gtk.ToggleButton):
+        return widget.get_active()
+    if isinstance(widget, Gtk.SpinButton):
+        return widget.get_value_as_int()
+    if isinstance(widget, Gtk.ComboBoxText):
+        if isinstance(like, int):
+            return widget.get_active()
+        return widget.get_active_text() or ""
+    return widget.get_text().strip()
+
+
+def _set_widget_value(widget, value):
+    if isinstance(widget, Gtk.ToggleButton):
+        widget.set_active(value)
+    elif isinstance(widget, Gtk.SpinButton):
+        widget.set_value(value)
+    elif isinstance(widget, Gtk.ComboBoxText):
+        if isinstance(value, int):
+            widget.set_active(int(value))
+        else:
+            _set_combo_text(widget, value)
+    else:
+        widget.set_text(value)
+
+
+def _url_lines(text):
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 class MainWindow(Gtk.ApplicationWindow):
     def __init__(self, application=None):
         super().__init__(application=application, title="yt-dlp Frontend")
         self.settings = Settings()
-        self.tasks: list[Task] = []
-        self.active: set[Task] = set()
-        self.preview_worker: PreviewWorker | None = None
-        self.playlist_worker: PlaylistWorker | None = None
+        self.queue = DownloadQueue()
+        self._rows: dict = {}  # Task -> Gtk.TreeRowReference
+        self.preview_worker: InfoWorker | None = None
+        self.playlist_worker: InfoWorker | None = None
         self.history = History()
         self.history_dialog = None
         self._history_store = None
         self._history_view = None
         self._history_search = None
-        self._quitting = False
         self._log_mark = None
 
         self.set_default_size(1080, 720)
@@ -149,6 +132,12 @@ class MainWindow(Gtk.ApplicationWindow):
         self._setup_ui()
         self._load_settings()
         self._update_statusbar()
+
+        self.queue.connect("task-added", self._on_task_added)
+        self.queue.connect("task-changed", self._on_task_changed)
+        self.queue.connect("task-removed", self._on_task_removed)
+        self.queue.connect("task-log", self._on_task_log)
+        self.queue.connect("task-stopped", self._on_task_stopped)
 
         self.connect("delete-event", self._on_delete_event)
 
@@ -188,6 +177,30 @@ class MainWindow(Gtk.ApplicationWindow):
 
         self.add(root)
         self.set_default(self.add_btn)
+
+        # Each Options field and the widget that edits it.
+        self._option_widgets = {
+            "output_dir": self.dir_edit,
+            "template": self.template_edit,
+            "format_mode": self.format_combo,
+            "quality": self.quality_combo,
+            "audio_format": self.audio_combo,
+            "audio_quality": self.audio_quality_combo,
+            "playlist": self.playlist_cb,
+            "cookies": self.cookies_edit,
+            "proxy": self.proxy_edit,
+            "rate_limit": self.rate_edit,
+            "retries": self.retries_spin,
+            "fragments": self.frag_spin,
+            "extra_args": self.extra_edit,
+            "subtitles": self.subs_cb,
+            "subtitle_langs": self.subs_langs_edit,
+            "auto_subs": self.auto_subs_cb,
+            "embed_subs": self.embed_subs_cb,
+            "embed_metadata": self.embed_metadata_cb,
+            "embed_thumbnail": self.embed_thumbnail_cb,
+            "embed_chapters": self.embed_chapters_cb,
+        }
 
     def _build_url_group(self):
         frame = _frame("Video URL(s) — one per line")
@@ -270,19 +283,16 @@ class MainWindow(Gtk.ApplicationWindow):
         self.format_combo = Gtk.ComboBoxText()
         for item in ("Best available", "Specific resolution", "Audio only"):
             self.format_combo.append_text(item)
-        self.format_combo.set_active(0)
         self.format_combo.set_hexpand(True)
 
         self.quality_combo = Gtk.ComboBoxText()
         for resolution in RESOLUTIONS:
             self.quality_combo.append_text(f"{resolution}p")
-        self.quality_combo.set_active(RESOLUTIONS.index("1080"))
         self.quality_combo.set_hexpand(True)
 
         self.audio_combo = Gtk.ComboBoxText()
         for audio_format in AUDIO_FORMATS:
             self.audio_combo.append_text(audio_format)
-        self.audio_combo.set_active(0)
         self.audio_combo.set_hexpand(True)
 
         self.audio_quality_combo = Gtk.ComboBoxText()
@@ -294,7 +304,6 @@ class MainWindow(Gtk.ApplicationWindow):
             else:
                 label = str(index)
             self.audio_quality_combo.append_text(label)
-        self.audio_quality_combo.set_active(0)
         self.audio_quality_combo.set_hexpand(True)
 
         format_rows = (
@@ -319,7 +328,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.dir_edit = Gtk.Entry()
         self.dir_edit.set_hexpand(True)
         self.dir_edit.set_width_chars(8)
-        self.dir_edit.set_placeholder_text(os.path.expanduser("~/Downloads"))
+        self.dir_edit.set_placeholder_text(DEFAULT_OUTPUT_DIR)
         self.dir_btn = Gtk.Button(label="Browse…")
         self.dir_btn.set_size_request(80, -1)
         dir_row.pack_start(self.dir_edit, True, True, 0)
@@ -328,7 +337,7 @@ class MainWindow(Gtk.ApplicationWindow):
         out_box.pack_start(Gtk.Label(label="Filename template:", xalign=0), False, False, 0)
         self.template_edit = Gtk.Entry()
         self.template_edit.set_width_chars(8)
-        self.template_edit.set_placeholder_text("%(title)s [%(id)s].%(ext)s")
+        self.template_edit.set_placeholder_text(DEFAULT_TEMPLATE)
         self.template_edit.set_tooltip_text(
             "yt-dlp output template, e.g. %(title)s [%(id)s].%(ext)s"
         )
@@ -390,9 +399,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.rate_edit.set_width_chars(8)
         self.rate_edit.set_placeholder_text("e.g. 1M")
         self.retries_spin = Gtk.SpinButton.new_with_range(0, 20, 1)
-        self.retries_spin.set_value(3)
         self.frag_spin = Gtk.SpinButton.new_with_range(0, 32, 1)
-        self.frag_spin.set_value(4)
         self.frag_spin.set_tooltip_text("Concurrent fragment downloads (DASH/HLS)")
         self.extra_edit = Gtk.Entry()
         self.extra_edit.set_width_chars(8)
@@ -458,32 +465,34 @@ class MainWindow(Gtk.ApplicationWindow):
             bar.pack_start(button, False, False, 0)
         bar.pack_start(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL), True, True, 0)
         self.max_concurrent_spin = Gtk.SpinButton.new_with_range(1, 8, 1)
-        self.max_concurrent_spin.set_value(1)
         self.max_concurrent_spin.set_tooltip_text("Maximum simultaneous downloads")
         bar.pack_end(self.max_concurrent_spin, False, False, 0)
         bar.pack_end(Gtk.Label(label="Concurrent:"), False, False, 0)
         box.pack_start(bar, False, False, 0)
 
-        self.store = Gtk.ListStore(str, str, str, str, float, str, str, str, str, object)
+        # One column holding the Task; cells render straight from it.
+        self.store = Gtk.ListStore(object)
         self.table = Gtk.TreeView(model=self.store)
         self.table.set_headers_visible(True)
         self.table.set_grid_lines(Gtk.TreeViewGridLines.HORIZONTAL)
         selection = self.table.get_selection()
         selection.set_mode(Gtk.SelectionMode.MULTIPLE)
 
-        self._append_column("#", COL_INDEX, fixed=40)
+        self._append_column("#", lambda _task, index: str(index + 1), fixed=40)
         self._append_column(
             "Name",
-            COL_NAME,
+            lambda task, _index: task.name,
             expand=True,
             ellipsize=Pango.EllipsizeMode.END,
             min_width=100,
         )
-        self._append_column("Status", COL_STATUS, fixed=120, color_column=COL_COLOR)
+        self._append_column(
+            "Status", lambda task, _index: task.status.value, fixed=120, colored=True
+        )
         self._append_progress_column()
-        self._append_column("Speed", COL_SPEED, fixed=100)
-        self._append_column("ETA", COL_ETA, fixed=90)
-        self._append_column("Size", COL_SIZE, fixed=110)
+        self._append_column("Speed", lambda task, _index: task.speed, fixed=100)
+        self._append_column("ETA", lambda task, _index: task.eta, fixed=90)
+        self._append_column("Size", lambda task, _index: task.size, fixed=110)
         self.table.connect("row-activated", self._on_row_activated)
 
         table_scroll = Gtk.ScrolledWindow()
@@ -529,18 +538,28 @@ class MainWindow(Gtk.ApplicationWindow):
         self.clear_btn.connect("clicked", self._clear_completed)
         self.history_btn.connect("clicked", self._show_history)
         clear_log_btn.connect("clicked", self._clear_log)
-        self.max_concurrent_spin.connect("value-changed", lambda _spin: self._start_next())
+        self.max_concurrent_spin.connect(
+            "value-changed",
+            lambda spin: self.queue.set_max_running(spin.get_value_as_int()),
+        )
         return box
 
-    def _append_column(self, title, column, fixed=None, expand=False,
-                       ellipsize=None, min_width=None, color_column=None):
+    def _append_column(self, title, text_of, fixed=None, expand=False,
+                       ellipsize=None, min_width=None, colored=False):
+        """Add a text column; ``text_of(task, row_index)`` gives its text."""
         renderer = Gtk.CellRendererText()
         if ellipsize is not None:
             renderer.set_property("ellipsize", ellipsize)
         view_column = Gtk.TreeViewColumn(title, renderer)
-        view_column.add_attribute(renderer, "text", column)
-        if color_column is not None:
-            view_column.add_attribute(renderer, "foreground", color_column)
+
+        def render(_column, cell, model, tree_iter, _data):
+            task = model[tree_iter][0]
+            index = model.get_path(tree_iter).get_indices()[0]
+            cell.set_property("text", text_of(task, index))
+            if colored:
+                cell.set_property("foreground", task.status.color)
+
+        view_column.set_cell_data_func(renderer, render)
         if fixed is not None:
             view_column.set_sizing(Gtk.TreeViewColumnSizing.FIXED)
             view_column.set_fixed_width(fixed)
@@ -552,8 +571,13 @@ class MainWindow(Gtk.ApplicationWindow):
     def _append_progress_column(self):
         renderer = Gtk.CellRendererProgress()
         view_column = Gtk.TreeViewColumn("Progress", renderer)
-        view_column.add_attribute(renderer, "value", COL_PCT)
-        view_column.add_attribute(renderer, "text", COL_PCT_TEXT)
+
+        def render(_column, cell, model, tree_iter, _data):
+            pct = model[tree_iter][0].pct
+            cell.set_property("value", int(max(0.0, min(100.0, pct))))
+            cell.set_property("text", f"{pct:.0f}%" if pct else "")
+
+        view_column.set_cell_data_func(renderer, render)
         view_column.set_expand(True)
         self.table.append_column(view_column)
 
@@ -576,37 +600,27 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # ------------------------------------------------------------- settings
 
+    def _read_options(self):
+        defaults = Options()
+        return Options(
+            **{
+                name: _widget_value(widget, getattr(defaults, name))
+                for name, widget in self._option_widgets.items()
+            }
+        )
+
+    def _show_options(self, options):
+        for name, widget in self._option_widgets.items():
+            _set_widget_value(widget, getattr(options, name))
+
     def _load_settings(self):
         settings = self.settings
-        self.dir_edit.set_text(
-            settings.get("output_dir", os.path.expanduser("~/Downloads"))
-        )
-        self.template_edit.set_text(
-            settings.get("template", "%(title)s [%(id)s].%(ext)s")
-        )
-        format_mode = settings.getint("format_mode", 0)
-        self.format_combo.set_active(format_mode if 0 <= format_mode <= 2 else 0)
-        _set_combo_text(self.quality_combo, settings.get("quality", "1080p"))
-        _set_combo_text(self.audio_combo, settings.get("audio_format", "mp3"))
-        audio_quality = settings.getint("audio_quality", 0)
-        self.audio_quality_combo.set_active(
-            audio_quality if 0 <= audio_quality <= 10 else 0
-        )
-        self.playlist_cb.set_active(settings.getbool("playlist", False))
-        self.cookies_edit.set_text(settings.get("cookies", ""))
-        self.proxy_edit.set_text(settings.get("proxy", ""))
-        self.rate_edit.set_text(settings.get("rate_limit", ""))
-        self.retries_spin.set_value(settings.getint("retries", 3))
-        self.frag_spin.set_value(settings.getint("fragments", 4))
-        self.extra_edit.set_text(settings.get("extra_args", ""))
+        # Show the defaults first, so a stale saved value that matches no
+        # combo entry still leaves a valid choice selected.
+        self._show_options(Options())
+        self._show_options(Options.load(settings))
         self.max_concurrent_spin.set_value(settings.getint("max_concurrent", 1))
-        self.subs_cb.set_active(settings.getbool("subtitles", False))
-        self.subs_langs_edit.set_text(settings.get("subtitle_langs", "en.*"))
-        self.auto_subs_cb.set_active(settings.getbool("auto_subs", False))
-        self.embed_subs_cb.set_active(settings.getbool("embed_subs", False))
-        self.embed_metadata_cb.set_active(settings.getbool("embed_metadata", False))
-        self.embed_thumbnail_cb.set_active(settings.getbool("embed_thumbnail", False))
-        self.embed_chapters_cb.set_active(settings.getbool("embed_chapters", False))
+        self.queue.set_max_running(self.max_concurrent_spin.get_value_as_int())
         self.adv_toggle.set_active(settings.getbool("advanced", False))
         self._on_format_changed(self.format_combo)
         self._on_subtitles_toggled(self.subs_cb)
@@ -619,27 +633,8 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _save_settings(self):
         settings = self.settings
-        settings.set("output_dir", self.dir_edit.get_text().strip())
-        settings.set("template", self.template_edit.get_text().strip())
-        settings.set("format_mode", self.format_combo.get_active())
-        settings.set("quality", self._combo_text(self.quality_combo))
-        settings.set("audio_format", self._combo_text(self.audio_combo))
-        settings.set("audio_quality", self.audio_quality_combo.get_active())
-        settings.set("playlist", self.playlist_cb.get_active())
-        settings.set("cookies", self.cookies_edit.get_text().strip())
-        settings.set("proxy", self.proxy_edit.get_text().strip())
-        settings.set("rate_limit", self.rate_edit.get_text().strip())
-        settings.set("retries", self.retries_spin.get_value_as_int())
-        settings.set("fragments", self.frag_spin.get_value_as_int())
-        settings.set("extra_args", self.extra_edit.get_text().strip())
+        self._read_options().save(settings)
         settings.set("max_concurrent", self.max_concurrent_spin.get_value_as_int())
-        settings.set("subtitles", self.subs_cb.get_active())
-        settings.set("subtitle_langs", self.subs_langs_edit.get_text().strip())
-        settings.set("auto_subs", self.auto_subs_cb.get_active())
-        settings.set("embed_subs", self.embed_subs_cb.get_active())
-        settings.set("embed_metadata", self.embed_metadata_cb.get_active())
-        settings.set("embed_thumbnail", self.embed_thumbnail_cb.get_active())
-        settings.set("embed_chapters", self.embed_chapters_cb.get_active())
         settings.set("advanced", self.adv_toggle.get_active())
         width, height = self.get_size()
         settings.set("window_width", width)
@@ -649,15 +644,11 @@ class MainWindow(Gtk.ApplicationWindow):
 
     # -------------------------------------------------------------- helpers
 
-    @staticmethod
-    def _combo_text(combo):
-        return combo.get_active_text() or ""
-
     def _on_format_changed(self, _combo):
         mode = self.format_combo.get_active()
-        self.quality_combo.set_sensitive(mode == 1)
-        self.audio_combo.set_sensitive(mode == 2)
-        self.audio_quality_combo.set_sensitive(mode == 2)
+        self.quality_combo.set_sensitive(mode == FormatMode.RESOLUTION)
+        self.audio_combo.set_sensitive(mode == FormatMode.AUDIO)
+        self.audio_quality_combo.set_sensitive(mode == FormatMode.AUDIO)
 
     def _on_subtitles_toggled(self, button):
         active = button.get_active()
@@ -666,7 +657,7 @@ class MainWindow(Gtk.ApplicationWindow):
         self.auto_subs_cb.set_sensitive(active)
         self.embed_subs_cb.set_sensitive(active)
 
-    def _browse_dir(self):
+    def _browse_dir(self, _button=None):
         dialog = Gtk.FileChooserDialog(
             title="Choose output folder",
             transient_for=self,
@@ -686,7 +677,7 @@ class MainWindow(Gtk.ApplicationWindow):
             self.dir_edit.set_text(dialog.get_filename() or "")
         dialog.destroy()
 
-    def _browse_cookies(self):
+    def _browse_cookies(self, _button=None):
         dialog = Gtk.FileChooserDialog(
             title="Choose cookies file",
             transient_for=self,
@@ -712,89 +703,6 @@ class MainWindow(Gtk.ApplicationWindow):
             self.cookies_edit.set_text(dialog.get_filename() or "")
         dialog.destroy()
 
-    def _audio_quality(self):
-        audio_format = self._combo_text(self.audio_combo)
-        quality = self.audio_quality_combo.get_active()
-        if quality < 0:
-            quality = 0
-        if audio_format in ("wav", "flac"):
-            return None
-        if audio_format in ("m4a", "aac"):
-            return {
-                0: "192K",
-                2: "160K",
-                4: "128K",
-                6: "96K",
-                8: "64K",
-                10: "48K",
-            }.get(quality, "128K")
-        return str(quality)
-
-    def _build_args(self):
-        args = ["--newline", "--no-colors"]
-        if not self.playlist_cb.get_active():
-            args.append("--no-playlist")
-        mode = self.format_combo.get_active()
-        if mode == 0:
-            args += ["-f", "bv*+ba/b"]
-        elif mode == 1:
-            height = self._combo_text(self.quality_combo).rstrip("p")
-            args += ["-f", f"bv*[height<=?{height}]+ba/b[height<=?{height}]"]
-        else:
-            args += [
-                "-f",
-                "ba/b",
-                "--extract-audio",
-                "--audio-format",
-                self._combo_text(self.audio_combo),
-            ]
-            quality = self._audio_quality()
-            if quality:
-                args += ["--audio-quality", quality]
-        outdir = self.dir_edit.get_text().strip() or os.path.expanduser("~")
-        try:
-            os.makedirs(outdir, exist_ok=True)
-        except OSError as exc:
-            self._warn("Output folder", f"Cannot create output folder:\n{exc}")
-        template = (
-            self.template_edit.get_text().strip()
-            or "%(title)s [%(id)s].%(ext)s"
-        )
-        args += ["-o", os.path.join(outdir, template)]
-        cookies = self.cookies_edit.get_text().strip()
-        if cookies:
-            args += ["--cookies", cookies]
-        proxy = self.proxy_edit.get_text().strip()
-        if proxy:
-            args += ["--proxy", proxy]
-        rate = self.rate_edit.get_text().strip()
-        if rate:
-            args += ["--limit-rate", rate]
-        retries = self.retries_spin.get_value_as_int()
-        if retries:
-            args += ["--retries", str(retries)]
-        fragments = self.frag_spin.get_value_as_int()
-        if fragments:
-            args += ["--concurrent-fragments", str(fragments)]
-        if self.subs_cb.get_active():
-            args.append("--write-subs")
-            if self.auto_subs_cb.get_active():
-                args.append("--write-auto-subs")
-            languages = self.subs_langs_edit.get_text().strip() or "en.*"
-            args += ["--sub-langs", languages]
-            if self.embed_subs_cb.get_active():
-                args.append("--embed-subs")
-        if self.embed_metadata_cb.get_active():
-            args.append("--embed-metadata")
-        if self.embed_thumbnail_cb.get_active():
-            args.append("--embed-thumbnail")
-        if self.embed_chapters_cb.get_active():
-            args.append("--embed-chapters")
-        extra = self.extra_edit.get_text().strip()
-        if extra:
-            args += shlex.split(extra)
-        return args
-
     def _warn(self, title, text, secondary=None):
         dialog = Gtk.MessageDialog(
             transient_for=self,
@@ -811,13 +719,7 @@ class MainWindow(Gtk.ApplicationWindow):
 
     def _selected_tasks(self):
         model, paths = self.table.get_selection().get_selected_rows()
-        tasks = []
-        for path in paths:
-            try:
-                tasks.append(model[path][COL_TASK])
-            except (KeyError, TypeError, IndexError):
-                continue
-        return tasks
+        return [model[path][0] for path in paths]
 
     def _append_log(self, text):
         end = self.log_buffer.get_end_iter()
@@ -834,240 +736,100 @@ class MainWindow(Gtk.ApplicationWindow):
         self.log_buffer.set_text("")
 
     def _update_statusbar(self):
-        active = sum(1 for task in self.tasks if task.status in ACTIVE_STATES)
-        completed = sum(1 for task in self.tasks if task.status == "completed")
-        failed = sum(1 for task in self.tasks if task.status == "failed")
+        running, completed, failed = self.queue.counts()
         self.counts_label.set_text(
-            f"Active: {active}    Completed: {completed}    Failed: {failed}"
+            f"Active: {running}    Completed: {completed}    Failed: {failed}"
         )
 
-    def _url_text(self):
+    def _urls(self):
         buffer = self.url_edit.get_buffer()
-        return buffer.get_text(
-            buffer.get_start_iter(), buffer.get_end_iter(), True
-        )
+        text = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
+        return _url_lines(text)
 
     # --------------------------------------------------------------- queue
 
     def add_to_queue(self, _button=None):
-        urls = [line.strip() for line in self._url_text().splitlines() if line.strip()]
+        urls = self._urls()
         if not urls:
             self.status_label.set_text("Paste at least one URL first.")
             return
-        self._enqueue(urls)
-        self.url_edit.get_buffer().set_text("")
-        self.status_label.set_text(f"Added {len(urls)} item(s) to the queue.")
+        if self._enqueue([(url, None) for url in urls]):
+            self.url_edit.get_buffer().set_text("")
+            self.status_label.set_text(f"Added {len(urls)} item(s) to the queue.")
 
-    def _enqueue(self, urls, names=None):
-        """Append URLs (and optional display names) to the queue."""
-        added = 0
-        for index, url in enumerate(urls):
-            if not url:
-                continue
-            name = url
-            if names is not None and index < len(names) and names[index]:
-                name = names[index]
-            task = Task(url=url, name=name, row=len(self.tasks))
-            self.tasks.append(task)
-            self.store.append(
-                [
-                    str(task.row + 1),
-                    task.name,
-                    task.status,
-                    STATUS_COLORS.get(task.status, "#ffffff"),
-                    0.0,
-                    "",
-                    "",
-                    "",
-                    "",
-                    task,
-                ]
-            )
-            added += 1
-        if added:
-            self._update_statusbar()
-            self._start_next()
-        return added
+    def _enqueue(self, items):
+        """Queue ``(url, name)`` pairs with the options as they are now.
 
-    def _update_row(self, task):
-        if task.row < 0 or task.row >= self.store.iter_n_children(None):
-            return
-        row = self.store[task.row]
-        row[COL_INDEX] = str(self.tasks.index(task) + 1)
-        row[COL_NAME] = task.name
-        row[COL_STATUS] = task.status
-        row[COL_COLOR] = STATUS_COLORS.get(task.status, "#ffffff")
-        row[COL_PCT] = max(0.0, min(100.0, task.pct))
-        row[COL_PCT_TEXT] = f"{task.pct:.0f}%" if task.pct else ""
-        row[COL_SPEED] = task.speed
-        row[COL_ETA] = task.eta
-        row[COL_SIZE] = task.size
-
-    def _reindex(self):
-        for index, task in enumerate(self.tasks):
-            task.row = index
-            if index < self.store.iter_n_children(None):
-                self.store[index][COL_INDEX] = str(index + 1)
-
-    def _remove_task(self, task):
-        if 0 <= task.row < self.store.iter_n_children(None):
-            path = Gtk.TreePath.new_from_indices([task.row])
-            tree_iter = self.store.get_iter(path)
-            self.store.remove(tree_iter)
-        if task in self.tasks:
-            self.tasks.remove(task)
-
-    def _start_next(self):
-        if self._quitting:
-            return
-        maximum = self.max_concurrent_spin.get_value_as_int()
-        while len(self.active) < maximum:
-            next_task = next(
-                (task for task in self.tasks if task.status == "pending"), None
-            )
-            if next_task is None:
-                break
-            self._start_task(next_task)
-
-    def _start_task(self, task):
-        worker = DownloadWorker(task.url, self._build_args())
-        worker.connect("log", lambda _worker, line, t=task: self._on_log(t, line))
-        worker.connect(
-            "progress",
-            lambda _worker, pct, speed, eta, size, t=task: self._on_progress(
-                t, pct, speed, eta, size
-            ),
-        )
-        worker.connect(
-            "state-changed", lambda _worker, state, t=task: self._on_state(t, state)
-        )
-        worker.connect(
-            "destination",
-            lambda _worker, path, t=task: self._on_destination(t, path),
-        )
-        worker.connect(
-            "finished",
-            lambda _worker, result, message, t=task: self._on_finished(
-                t, result, message
-            ),
-        )
-        task.worker = worker
-        self.active.add(task)
-        task.status = "starting"
-        self._update_row(task)
-        self._update_statusbar()
-        worker.start()
+        Returns False (and queues nothing) if the options are unusable.
+        """
+        options = self._read_options()
+        try:
+            args = build_args(options)
+        except ValueError as exc:
+            self._warn("Extra args", f"Cannot parse the extra arguments:\n{exc}")
+            return False
+        try:
+            os.makedirs(options.resolved_output_dir, exist_ok=True)
+        except OSError as exc:
+            self._warn("Output folder", f"Cannot create output folder:\n{exc}")
+        self.queue.add(items, args)
+        return True
 
     # ----------------------------------------------------------- task events
 
-    def _on_log(self, task, line):
+    def _on_task_added(self, _queue, task):
+        tree_iter = self.store.append([task])
+        self._rows[task] = Gtk.TreeRowReference.new(
+            self.store, self.store.get_path(tree_iter)
+        )
+        self._update_statusbar()
+
+    def _on_task_changed(self, _queue, task):
+        ref = self._rows.get(task)
+        if ref is not None and ref.valid():
+            path = ref.get_path()
+            self.store.row_changed(path, self.store.get_iter(path))
+        self._update_statusbar()
+
+    def _on_task_removed(self, _queue, task):
+        ref = self._rows.pop(task, None)
+        if ref is not None and ref.valid():
+            self.store.remove(self.store.get_iter(ref.get_path()))
+        self._update_statusbar()
+
+    def _on_task_log(self, _queue, task, line):
         self._append_log(f"[{task.name[:48]}] {line}")
 
-    def _on_progress(self, task, pct, speed, eta, size):
-        task.pct = pct
-        task.speed = speed
-        task.eta = eta
-        task.size = size
-        self._update_row(task)
-
-    def _on_state(self, task, state):
-        task.status = state
-        self._update_row(task)
-        self._update_statusbar()
-
-    def _on_destination(self, task, path):
-        task.destination = path
-        if task.name == task.url:
-            task.name = os.path.splitext(os.path.basename(path))[0]
-            self._update_row(task)
-
-    def _on_finished(self, task, result, message):
-        self.active.discard(task)
-        worker = task.worker
-        task.worker = None
-        if worker is not None:
-            # The thread has already emitted its final signal; make sure it is
-            # fully gone before dropping our last reference.
-            worker.wait(5.0)
-        if result == "success":
-            task.status = "completed"
-            task.pct = 100.0
-            task.speed = ""
-            task.eta = ""
-            if task.destination and not os.path.exists(task.destination):
-                # Audio conversion changed the extension; find the final file.
-                base, _ = os.path.splitext(task.destination)
-                for extension in (
-                    ".mp3",
-                    ".m4a",
-                    ".opus",
-                    ".ogg",
-                    ".wav",
-                    ".flac",
-                    ".aac",
-                ):
-                    candidate = base + extension
-                    if os.path.exists(candidate):
-                        task.destination = candidate
-                        break
-        elif result == "paused":
-            task.status = "paused"
-        elif result == "cancelled":
-            task.status = "cancelled"
-        else:
-            task.status = "failed"
-        self._record_history(task, message)
-        self._update_row(task)
-        self._update_statusbar()
+    def _on_task_stopped(self, _queue, task, message):
+        if task.status.is_finished:
+            self.history.add(
+                url=task.url,
+                name=task.name,
+                status=task.status.value,
+                destination=task.destination,
+                size=task.size,
+                message=message,
+            )
+            if self.history_dialog is not None:
+                self._refresh_history_store()
         self.status_label.set_text(f"{task.name[:60]}: {message}")
-        self._start_next()
-
-    def _record_history(self, task, message):
-        if task.status not in ("completed", "cancelled", "failed"):
-            return
-        self.history.add(
-            url=task.url,
-            name=task.name,
-            status=task.status,
-            destination=task.destination or "",
-            size=task.size or "",
-            message=message or "",
-        )
-        if self.history_dialog is not None:
-            self._refresh_history_store()
 
     # ------------------------------------------------------------- actions
 
     def _pause_selected(self, _button=None):
-        for task in self._selected_tasks():
-            if task.status in ACTIVE_STATES and task.worker is not None:
-                task.worker.request_pause()
+        self.queue.pause(self._selected_tasks())
 
     def _resume_selected(self, _button=None):
-        resumed = 0
-        for task in self._selected_tasks():
-            if task.status == "paused":
-                task.status = "pending"
-                self._update_row(task)
-                resumed += 1
-        if resumed:
-            self._start_next()
+        self.queue.resume(self._selected_tasks())
 
     def _cancel_selected(self, _button=None):
-        for task in self._selected_tasks():
-            if task.worker is not None:
-                task.worker.request_cancel()
-            elif task.status == "pending":
-                task.status = "cancelled"
-                self._update_row(task)
-        self._update_statusbar()
+        self.queue.cancel(self._selected_tasks())
 
     def _open_folder_for(self, task):
         if task.destination and os.path.exists(task.destination):
             open_path(os.path.dirname(task.destination))
         else:
-            outdir = self.dir_edit.get_text().strip() or os.path.expanduser("~")
-            open_path(outdir)
+            open_path(self._read_options().resolved_output_dir)
 
     def _open_folder(self, _button=None):
         tasks = self._selected_tasks()
@@ -1075,25 +837,10 @@ class MainWindow(Gtk.ApplicationWindow):
             self._open_folder_for(tasks[0])
 
     def _remove_selected(self, _button=None):
-        to_remove = [task for task in self._selected_tasks() if task.worker is None]
-        for task in sorted(to_remove, key=lambda item: item.row, reverse=True):
-            self._remove_task(task)
-        if to_remove:
-            self._reindex()
-            self._update_statusbar()
+        self.queue.remove(self._selected_tasks())
 
     def _clear_completed(self, _button=None):
-        to_remove = [
-            task
-            for task in self.tasks
-            if task.status in ("completed", "cancelled", "failed")
-            and task.worker is None
-        ]
-        for task in sorted(to_remove, key=lambda item: item.row, reverse=True):
-            self._remove_task(task)
-        if to_remove:
-            self._reindex()
-            self._update_statusbar()
+        self.queue.clear_finished()
 
     # ------------------------------------------------------------- history
 
@@ -1173,19 +920,15 @@ class MainWindow(Gtk.ApplicationWindow):
             return [model[path][6] for path in paths]
 
         def requeue(_button):
-            entries = selected_entries()
-            urls = [entry.get("url") for entry in entries if entry.get("url")]
-            names = [
-                entry.get("name") or entry.get("url")
-                for entry in entries
+            items = [
+                (entry["url"], entry.get("name"))
+                for entry in selected_entries()
                 if entry.get("url")
             ]
-            if not urls:
-                return
-            self._enqueue(urls, names)
-            self.status_label.set_text(
-                f"Added {len(urls)} item(s) from history to the queue."
-            )
+            if items and self._enqueue(items):
+                self.status_label.set_text(
+                    f"Added {len(items)} item(s) from history to the queue."
+                )
 
         def open_folder(_button):
             entries = selected_entries()
@@ -1195,11 +938,7 @@ class MainWindow(Gtk.ApplicationWindow):
             if destination:
                 open_path(os.path.dirname(destination))
             else:
-                outdir = (
-                    self.dir_edit.get_text().strip()
-                    or os.path.expanduser("~")
-                )
-                open_path(outdir)
+                open_path(self._read_options().resolved_output_dir)
 
         def remove(_button):
             entries = selected_entries()
@@ -1290,87 +1029,49 @@ class MainWindow(Gtk.ApplicationWindow):
                     status,
                     entry.get("size") or "",
                     entry.get("destination") or "",
-                    STATUS_COLORS.get(status, "#ffffff"),
+                    status_color(status),
                     entry,
                 ]
             )
 
     def _on_row_activated(self, _tree, path, _column):
-        try:
-            task = self.store[path][COL_TASK]
-        except (KeyError, TypeError, IndexError):
-            return
-        if task.status == "completed":
+        task = self.store[path][0]
+        if task.status is Status.COMPLETED:
             self._open_folder_for(task)
-        elif task.status == "paused":
-            task.status = "pending"
-            self._update_row(task)
-            self._start_next()
+        elif task.status is Status.PAUSED:
+            self.queue.resume([task])
 
     # ------------------------------------------------------------ playlist
 
+    def _start_info_worker(self, url, args, timeout, on_done):
+        options = self._read_options()
+        worker = InfoWorker(
+            url, args, cookies=options.cookies, proxy=options.proxy, timeout=timeout
+        )
+        worker.connect("finished", on_done)
+        worker.start()
+        return worker
+
     def _load_playlist(self, _button=None):
-        lines = [
-            line.strip()
-            for line in self._url_text().splitlines()
-            if line.strip()
-        ]
-        if not lines:
+        urls = self._urls()
+        if not urls:
             self.status_label.set_text("Paste a playlist URL first.")
             return
         if self.playlist_worker is not None:
             return
         self.playlist_btn.set_sensitive(False)
         self.status_label.set_text("Loading playlist…")
-        self.playlist_worker = PlaylistWorker(
-            lines[0],
-            cookies=self.cookies_edit.get_text().strip(),
-            proxy=self.proxy_edit.get_text().strip(),
+        self.playlist_worker = self._start_info_worker(
+            urls[0], ["--flat-playlist"], 120, self._on_playlist_loaded
         )
-        self.playlist_worker.connect("finished", self._on_playlist_loaded)
-        self.playlist_worker.start()
 
-    def _on_playlist_loaded(self, _worker, ok, error, payload):
+    def _on_playlist_loaded(self, _worker, ok, error, data):
         self.playlist_btn.set_sensitive(True)
         self.playlist_worker = None
         if not ok:
             self._warn("Playlist failed", error)
             return
-        try:
-            data = json.loads(payload) if payload.strip() else {}
-        except ValueError as exc:
-            self._warn("Playlist failed", f"Invalid playlist data: {exc}")
-            return
-        if isinstance(data, list):
-            entries = data
-            title = "Playlist"
-        else:
-            entries = data.get("entries") or []
-            title = data.get("title") or data.get("id") or "Playlist"
-        items = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            url = entry.get("webpage_url") or entry.get("url")
-            if not url:
-                continue
-            if (
-                not str(url).startswith(("http://", "https://"))
-                and entry.get("ie_key") == "Youtube"
-                and entry.get("id")
-            ):
-                url = f"https://www.youtube.com/watch?v={entry['id']}"
-            item_title = (
-                entry.get("title") or entry.get("id") or str(url)
-            )
-            channel = (
-                entry.get("uploader")
-                or entry.get("channel")
-                or entry.get("uploader_id")
-                or ""
-            )
-            duration = self._format_duration(entry.get("duration"))
-            items.append((str(url), str(item_title), str(channel), duration))
+        title, items = parse_playlist(data)
         if not items:
             self._warn(
                 "Playlist",
@@ -1378,27 +1079,15 @@ class MainWindow(Gtk.ApplicationWindow):
                 "Use Add to Queue to download a single video.",
             )
             return
-        self._show_playlist_dialog(str(title), items)
-
-    @staticmethod
-    def _format_duration(seconds):
-        try:
-            total = int(float(seconds))
-        except (TypeError, ValueError):
-            return ""
-        if total <= 0:
-            return ""
-        hours, remainder = divmod(total, 3600)
-        minutes, secs = divmod(remainder, 60)
-        if hours:
-            return f"{hours}:{minutes:02d}:{secs:02d}"
-        return f"{minutes}:{secs:02d}"
+        self._show_playlist_dialog(title, items)
 
     def _show_playlist_dialog(self, title, items):
         # Selected, #, title, channel, duration, URL
         store = Gtk.ListStore(bool, str, str, str, str, str)
-        for index, (url, item_title, channel, duration) in enumerate(items, 1):
-            store.append([True, str(index), item_title, channel, duration, url])
+        for index, item in enumerate(items, 1):
+            store.append(
+                [True, str(index), item.title, item.channel, item.duration, item.url]
+            )
 
         dialog = Gtk.Dialog(
             title="Select playlist items",
@@ -1490,44 +1179,31 @@ class MainWindow(Gtk.ApplicationWindow):
 
         if response != Gtk.ResponseType.ACCEPT or not selected:
             return
-        urls = [url for url, _title in selected]
-        names = [item_title for _url, item_title in selected]
-        self._enqueue(urls, names)
-        self.url_edit.get_buffer().set_text("")
-        self.status_label.set_text(
-            f"Added {len(selected)} playlist item(s) to the queue."
-        )
+        if self._enqueue(selected):
+            self.url_edit.get_buffer().set_text("")
+            self.status_label.set_text(
+                f"Added {len(selected)} playlist item(s) to the queue."
+            )
 
     # ------------------------------------------------------------- preview
 
     def _preview(self, _button=None):
-        lines = [
-            line.strip()
-            for line in self._url_text().splitlines()
-            if line.strip()
-        ]
-        if not lines:
+        urls = self._urls()
+        if not urls:
             self.status_label.set_text("Paste a URL to preview.")
             return
         self.preview_btn.set_sensitive(False)
-        self.preview_worker = PreviewWorker(
-            lines[0],
-            cookies=self.cookies_edit.get_text().strip(),
-            proxy=self.proxy_edit.get_text().strip(),
+        self.preview_worker = self._start_info_worker(
+            urls[0], ["--no-playlist"], 90, self._on_preview_done
         )
-        self.preview_worker.connect("finished", self._on_preview_done)
-        self.preview_worker.start()
 
-    def _on_preview_done(self, _worker, ok, text):
+    def _on_preview_done(self, _worker, ok, error, data):
         self.preview_btn.set_sensitive(True)
         self.preview_worker = None
         if not ok:
-            self._warn("Preview failed", text)
+            self._warn("Preview failed", error)
             return
-        fields = text.split("|")
-        while len(fields) < 7:
-            fields.append("")
-        title, uploader, duration, views, likes, thumbnail, video_id = fields[:7]
+        info = VideoInfo.from_json(data)
 
         dialog = Gtk.Dialog(
             title="Video info", transient_for=self, modal=True
@@ -1542,7 +1218,7 @@ class MainWindow(Gtk.ApplicationWindow):
         title_label = Gtk.Label()
         title_label.set_markup(
             "<big><b>%s</b></big>"
-            % GLib.markup_escape_text(title or "(untitled)")
+            % GLib.markup_escape_text(info.title or "(untitled)")
         )
         title_label.set_xalign(0)
         title_label.set_line_wrap(True)
@@ -1550,31 +1226,22 @@ class MainWindow(Gtk.ApplicationWindow):
         content.pack_start(title_label, False, False, 0)
 
         details = Gtk.Grid(column_spacing=10, row_spacing=4)
-        row = 0
-        for key, value in (
-            ("Uploader", uploader),
-            ("Duration", duration),
-            ("Views", views),
-            ("Likes", likes),
-            ("ID", video_id),
-        ):
-            if value and value.lower() != "none":
-                key_label = Gtk.Label(label=f"{key}:", xalign=0)
-                key_label.set_size_request(80, -1)
-                key_label.get_style_context().add_class("ytdlp-dim")
-                value_label = Gtk.Label(label=value, xalign=0)
-                value_label.set_selectable(True)
-                value_label.set_line_wrap(True)
-                details.attach(key_label, 0, row, 1, 1)
-                details.attach(value_label, 1, row, 1, 1)
-                row += 1
+        for row, (key, value) in enumerate(info.details()):
+            key_label = Gtk.Label(label=f"{key}:", xalign=0)
+            key_label.set_size_request(80, -1)
+            key_label.get_style_context().add_class("ytdlp-dim")
+            value_label = Gtk.Label(label=value, xalign=0)
+            value_label.set_selectable(True)
+            value_label.set_line_wrap(True)
+            details.attach(key_label, 0, row, 1, 1)
+            details.attach(value_label, 1, row, 1, 1)
         content.pack_start(details, False, False, 0)
 
-        if thumbnail:
+        if info.thumbnail:
             link = Gtk.Label()
             link.set_markup(
                 '<a href="%s">View thumbnail</a>'
-                % GLib.markup_escape_text(thumbnail)
+                % GLib.markup_escape_text(info.thumbnail)
             )
             link.set_xalign(0)
             link.connect("activate-link", self._on_link_activated)
@@ -1594,7 +1261,8 @@ class MainWindow(Gtk.ApplicationWindow):
     # -------------------------------------------------------------- closing
 
     def _on_delete_event(self, _window, _event):
-        if self.active and not self._quitting:
+        running = self.queue.running
+        if running:
             dialog = Gtk.MessageDialog(
                 transient_for=self,
                 flags=Gtk.DialogFlags.MODAL,
@@ -1603,7 +1271,7 @@ class MainWindow(Gtk.ApplicationWindow):
                 text="Downloads running",
             )
             dialog.format_secondary_text(
-                f"{len(self.active)} download(s) still running.\n"
+                f"{len(running)} download(s) still running.\n"
                 "Quit anyway? Partial files are kept."
             )
             dialog.set_default_response(Gtk.ResponseType.NO)
@@ -1611,13 +1279,6 @@ class MainWindow(Gtk.ApplicationWindow):
             dialog.destroy()
             if response != Gtk.ResponseType.YES:
                 return True
-        self._quitting = True
-        for task in list(self.active):
-            if task.worker is not None:
-                task.worker.request_cancel()
-        deadline = time.monotonic() + 3.0
-        for task in list(self.active):
-            if task.worker is not None:
-                task.worker.wait(max(0.0, deadline - time.monotonic()))
+        self.queue.shutdown(timeout=3.0)
         self._save_settings()
         return False

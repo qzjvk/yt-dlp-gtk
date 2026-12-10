@@ -15,8 +15,11 @@ py.install_sources(
   'ytdlp_gui/__init__.py',
   'ytdlp_gui/__main__.py',
   'ytdlp_gui/main_window.py',
+  'ytdlp_gui/download_queue.py',
   'ytdlp_gui/downloader.py',
   'ytdlp_gui/history.py',
+  'ytdlp_gui/info.py',
+  'ytdlp_gui/options.py',
   'ytdlp_gui/settings.py',
   subdir: 'ytdlp_gui',
 )
