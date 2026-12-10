@@ -1,9 +1,11 @@
 """yt-dlp subprocess workers for the GTK application.
 
-Each download runs in a plain Python thread, with ``--newline`` so progress
-lines can be parsed one at a time.  Results are marshalled to the GTK main
-loop with ``GLib.idle_add`` before GObject signals are emitted, which keeps
-all UI updates on the main thread.
+Each download runs in a plain Python thread. Instead of scraping yt-dlp's
+human-readable output, the worker asks yt-dlp for machine-readable lines
+(``PROTOCOL_ARGS``): JSON progress, the title before downloading, and the
+final file path after merging, conversion and moving. Results are marshalled
+to the GTK main loop with ``GLib.idle_add`` before GObject signals are
+emitted, which keeps all UI updates on the main thread.
 
 Pausing terminates the yt-dlp process group (yt-dlp keeps its ``.part`` file)
 and resuming simply restarts it, which continues from the partial file.
@@ -11,20 +13,77 @@ and resuming simply restarts it, which continues from the partial file.
 
 import json
 import os
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import threading
+from dataclasses import dataclass
 
 from gi.repository import GLib, GObject
 
-PROGRESS_RE = re.compile(
-    r"\[download\]\s+(?P<pct>\d+(?:\.\d+)?)%\s+of\s+(?P<size>[\d.]+\s*[KMGTPE]?i?B?)\s+at\s+"
-    r"(?P<speed>[\d.]+\s*[KMGTPE]?i?B?/s|Unknown B/s)\s+ETA\s+(?P<eta>[\d:]+|Unknown)"
+from .status import Status
+
+_PROGRESS = "[ytdlp-gui:progress] "
+_TITLE = "[ytdlp-gui:title] "
+_FILE = "[ytdlp-gui:file] "
+
+# Placed before the user's options. ``--print`` implies ``--quiet``, so
+# ``--no-quiet --progress`` keep the normal log and progress output.
+PROTOCOL_ARGS = [
+    "--newline",
+    "--no-colors",
+    "--progress-template",
+    f"download:{_PROGRESS}%(progress)j",
+    "--print",
+    f"before_dl:{_TITLE}%(title)s",
+    "--print",
+    f"after_move:{_FILE}%(filepath)s",
+    "--no-quiet",
+    "--progress",
+]
+
+# Log-line prefixes that mark the stage yt-dlp is in.
+_STAGES = (
+    ("[download]", Status.DOWNLOADING),
+    ("[Merger]", Status.MERGING),
+    ("[ExtractAudio]", Status.EXTRACTING_AUDIO),
+    ("[ffmpeg]", Status.POST_PROCESSING),
+    ("[info]", Status.FETCHING_INFO),
 )
-DEST_RE = re.compile(r"\[download\]\s+Destination:\s*(?P<path>.+)$")
+
+
+@dataclass(frozen=True)
+class Progress:
+    """Download progress, as shown in the queue table."""
+
+    pct: float = 0.0
+    speed: str = ""
+    eta: str = ""
+    size: str = ""
+
+    @classmethod
+    def from_json(cls, data):
+        """Build from yt-dlp's ``%(progress)j`` dictionary."""
+
+        def text(key):
+            value = str(data.get(key) or "").strip()
+            return "" if value == "N/A" else value
+
+        done = data.get("downloaded_bytes") or 0
+        total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+        pct = data.get("_percent")
+        if pct is None:
+            pct = 100.0 * done / total if total else 0.0
+        size = text("_total_bytes_str")
+        if not size and text("_total_bytes_estimate_str"):
+            size = "~" + text("_total_bytes_estimate_str")
+        return cls(
+            pct=float(pct),
+            speed=text("_speed_str"),
+            eta=text("_eta_str"),
+            size=size,
+        )
 
 
 def find_ytdlp():
@@ -74,9 +133,6 @@ class _ProcessWorker(GObject.GObject):
         if thread is not None:
             thread.join(timeout)
 
-    def is_alive(self):
-        return self._thread is not None and self._thread.is_alive()
-
     def _run(self):
         raise NotImplementedError
 
@@ -86,14 +142,21 @@ class _ProcessWorker(GObject.GObject):
 
 
 class DownloadWorker(_ProcessWorker):
-    """Runs one yt-dlp download and reports progress via signals."""
+    """Runs one yt-dlp download and reports what happens via signals.
+
+    Signals:
+      log (line), progress (Progress), status (Status): the current stage,
+      title (str), file (final path), finished (Status, message): the final
+      status is COMPLETED, FAILED, PAUSED or CANCELLED.
+    """
 
     __gsignals__ = {
         "log": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        "progress": (GObject.SignalFlags.RUN_FIRST, None, (float, str, str, str)),
-        "state-changed": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        "destination": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
-        "finished": (GObject.SignalFlags.RUN_FIRST, None, (str, str)),
+        "progress": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
+        "status": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
+        "title": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        "file": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        "finished": (GObject.SignalFlags.RUN_FIRST, None, (object, str)),
     }
 
     def __init__(self, url, args):
@@ -101,17 +164,19 @@ class DownloadWorker(_ProcessWorker):
         self.url = url
         self.args = args
         self._proc = None
-        self._stop = False
-        self._pause = False
-        self._last_state = ""
+        # PAUSED or CANCELLED once the user asked to stop; the last request wins.
+        self._stop_as = None
+        self._last_status = None
 
     def request_pause(self):
-        self._pause = True
-        self._terminate()
+        self._request_stop(Status.PAUSED)
 
     def request_cancel(self):
-        self._stop = True
-        self._terminate()
+        self._request_stop(Status.CANCELLED)
+
+    def _request_stop(self, status):
+        self._stop_as = status
+        self._signal_process_group(signal.SIGTERM)
 
     def _signal_process_group(self, sig):
         proc = self._proc
@@ -128,50 +193,37 @@ class DownloadWorker(_ProcessWorker):
         except (OSError, ProcessLookupError):
             pass
 
-    def _terminate(self):
-        self._signal_process_group(signal.SIGTERM)
+    def _emit_status(self, status):
+        if status is not self._last_status:
+            self._last_status = status
+            self._emit("status", status)
 
-    def _kill(self):
-        self._signal_process_group(signal.SIGKILL)
-
-    def _emit_state(self, state):
-        if state != self._last_state:
-            self._last_state = state
-            self._emit("state-changed", state)
-
-    def _parse(self, line):
-        match = PROGRESS_RE.search(line)
-        if match:
-            self._emit(
-                "progress",
-                float(match["pct"]),
-                match["speed"],
-                match["eta"],
-                match["size"],
-            )
-            self._emit_state("downloading")
-            return
-        match = DEST_RE.search(line)
-        if match:
-            self._emit("destination", match["path"].strip())
-            return
-        if line.startswith("[download]"):
-            self._emit_state("downloading")
-        elif line.startswith("[Merger]"):
-            self._emit_state("merging")
-        elif line.startswith("[ExtractAudio]"):
-            self._emit_state("extracting audio")
-        elif line.startswith("[ffmpeg]"):
-            self._emit_state("post-processing")
-        elif line.startswith("[info]"):
-            self._emit_state("fetching info")
+    def _handle(self, line):
+        if line.startswith(_PROGRESS):
+            try:
+                data = json.loads(line[len(_PROGRESS):])
+            except ValueError:
+                return
+            self._emit("progress", Progress.from_json(data))
+            self._emit("log", f"[download] {str(data.get('_default_template', '')).strip()}")
+            self._emit_status(Status.DOWNLOADING)
+        elif line.startswith(_TITLE):
+            self._emit("title", line[len(_TITLE):])
+        elif line.startswith(_FILE):
+            self._emit("file", line[len(_FILE):])
+        else:
+            self._emit("log", line)
+            for prefix, status in _STAGES:
+                if line.startswith(prefix):
+                    self._emit_status(status)
+                    break
 
     def _run(self):
         cmd_prefix = find_ytdlp()
         if not cmd_prefix:
-            self._emit("finished", "failed", "yt-dlp executable not found")
+            self._emit("finished", Status.FAILED, "yt-dlp executable not found")
             return
-        cmd = cmd_prefix + self.args + [self.url]
+        cmd = cmd_prefix + PROTOCOL_ARGS + self.args + [self.url]
         try:
             self._proc = subprocess.Popen(
                 cmd,
@@ -184,36 +236,32 @@ class DownloadWorker(_ProcessWorker):
                 start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
-            self._emit("finished", "failed", f"Failed to start yt-dlp: {exc}")
+            self._emit("finished", Status.FAILED, f"Failed to start yt-dlp: {exc}")
             return
 
-        rc = -1
         try:
-            if self._stop or self._pause:
-                self._terminate()
+            if self._stop_as is not None:
+                self._signal_process_group(signal.SIGTERM)
             for line in self._proc.stdout:
-                line = line.rstrip("\n")
-                self._emit("log", line)
-                self._parse(line)
-                if self._stop or self._pause:
+                self._handle(line.rstrip("\n"))
+                if self._stop_as is not None:
                     break
         finally:
-            if self._proc.poll() is None:
-                self._terminate()
+            self._signal_process_group(signal.SIGTERM)
             try:
                 rc = self._proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                self._kill()
+                self._signal_process_group(signal.SIGKILL)
                 rc = self._proc.wait()
 
-        if self._pause:
-            self._emit("finished", "paused", "Paused — partial file kept")
-        elif self._stop:
-            self._emit("finished", "cancelled", "Cancelled")
+        if self._stop_as is Status.PAUSED:
+            self._emit("finished", Status.PAUSED, "Paused — partial file kept")
+        elif self._stop_as is Status.CANCELLED:
+            self._emit("finished", Status.CANCELLED, "Cancelled")
         elif rc == 0:
-            self._emit("finished", "completed", "Completed")
+            self._emit("finished", Status.COMPLETED, "Completed")
         else:
-            self._emit("finished", "failed", f"yt-dlp exited with code {rc}")
+            self._emit("finished", Status.FAILED, f"yt-dlp exited with code {rc}")
 
 
 class InfoWorker(_ProcessWorker):
@@ -226,12 +274,10 @@ class InfoWorker(_ProcessWorker):
         "finished": (GObject.SignalFlags.RUN_FIRST, None, (bool, str, object)),
     }
 
-    def __init__(self, url, args, cookies="", proxy="", timeout=120):
+    def __init__(self, url, args, timeout=120):
         super().__init__()
         self.url = url
         self.args = args
-        self.cookies = cookies
-        self.proxy = proxy
         self.timeout = timeout
 
     def _run(self):
@@ -239,12 +285,7 @@ class InfoWorker(_ProcessWorker):
         if not cmd_prefix:
             self._emit("finished", False, "yt-dlp executable not found", None)
             return
-        cmd = cmd_prefix + ["--dump-single-json", "--no-warnings", *self.args]
-        if self.cookies:
-            cmd += ["--cookies", self.cookies]
-        if self.proxy:
-            cmd += ["--proxy", self.proxy]
-        cmd.append(self.url)
+        cmd = cmd_prefix + ["--dump-single-json", "--no-warnings", *self.args, self.url]
         try:
             out = subprocess.run(
                 cmd,
@@ -258,7 +299,7 @@ class InfoWorker(_ProcessWorker):
             self._emit("finished", False, str(exc), None)
             return
         if out.returncode != 0:
-            lines = [l for l in out.stderr.splitlines() if l.strip()]
+            lines = [line for line in out.stderr.splitlines() if line.strip()]
             message = lines[-1] if lines else f"yt-dlp exited with code {out.returncode}"
             self._emit("finished", False, message, None)
             return

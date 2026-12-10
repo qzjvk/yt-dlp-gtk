@@ -15,12 +15,18 @@ py.install_sources(
   'ytdlp_gui/__init__.py',
   'ytdlp_gui/__main__.py',
   'ytdlp_gui/main_window.py',
+  'ytdlp_gui/dialogs.py',
   'ytdlp_gui/download_queue.py',
   'ytdlp_gui/downloader.py',
+  'ytdlp_gui/fileio.py',
   'ytdlp_gui/history.py',
+  'ytdlp_gui/history_dialog.py',
   'ytdlp_gui/info.py',
   'ytdlp_gui/options.py',
+  'ytdlp_gui/options_panel.py',
   'ytdlp_gui/settings.py',
+  'ytdlp_gui/status.py',
+  'ytdlp_gui/widgets.py',
   subdir: 'ytdlp_gui',
 )
 
@@ -28,7 +34,10 @@ py.install_sources(
 launcher = configure_file(
   input: 'launcher.py.in',
   output: 'ytdlp-frontend',
-  configuration: {'PYTHON': py.full_path()},
+  configuration: {
+    'PYTHON': py.full_path(),
+    'PKGDIR': py.get_install_dir(),
+  },
 )
 install_data(launcher, install_dir: get_option('bindir'), install_mode: 'rwxr-xr-x')
 

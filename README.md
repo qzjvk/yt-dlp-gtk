@@ -41,7 +41,8 @@ Qt dependency.
 
 - Python 3.10+
 - PyGObject and GTK 3 (3.22 or newer)
-- `yt-dlp` on `PATH` (the GUI drives it as a subprocess)
+- a recent `yt-dlp` on `PATH` (the GUI drives it as a subprocess and relies
+  on `--progress-template`, `--print` and `--no-quiet`)
 - `ffmpeg` on `PATH` (needed for merging video+audio and audio conversion)
 
 Install the Python/GTK bindings with your distribution:
@@ -116,23 +117,31 @@ assets/hicolor-index.theme  index.theme for per-user hicolor installs
 ytdlp_gui/
     __init__.py
     __main__.py       Gtk.Application entry point (main())
-    main_window.py    main window and dialogs
-    download_queue.py DownloadQueue, Task and Status (queue state machine)
+    main_window.py    main window: layout and wiring
+    options_panel.py  options side panel (one bound widget per Options field)
+    history_dialog.py download history dialog
+    dialogs.py        video preview and playlist picker dialogs
+    widgets.py        shared GTK helpers (object lists, status colors, …)
+    download_queue.py DownloadQueue and Task (queue state machine)
     downloader.py     DownloadWorker / InfoWorker (yt-dlp subprocesses)
+    status.py         Status, shared by worker, queue and history
     info.py           typed views of yt-dlp JSON (preview, playlist)
     options.py        Options model, settings mapping, build_args()
     history.py        persistent download history (JSON, XDG state dir)
     settings.py       INI settings wrapper
+    fileio.py         atomic file writes
 ```
 
 ## How it works
 
-Each queued URL runs `yt-dlp` in its own Python thread with `--newline
---no-colors`, so progress lines (`[download] 45.2% of 10.23MiB at 2.34MiB/s
-ETA 00:05`) can be parsed line by line. Worker callbacks are marshalled to the
-GTK main loop with `GLib.idle_add`, so every widget update happens on the UI
-thread. State transitions (fetching info → downloading → merging / extracting
-audio / post-processing) are detected from yt-dlp's output prefixes.
+Each queued URL runs `yt-dlp` in its own Python thread. Rather than scraping
+its human-readable output, the worker asks yt-dlp for machine-readable lines:
+JSON progress (`--progress-template`), the title before downloading, and the
+final file path after merging or audio conversion (`--print`). Worker
+callbacks are marshalled to the GTK main loop with `GLib.idle_add`, so every
+widget update happens on the UI thread. Stage changes (fetching info →
+downloading → merging / extracting audio / post-processing) are detected from
+yt-dlp's log-line prefixes.
 
 Pausing sends `SIGTERM` to the yt-dlp process group; because yt-dlp keeps its
 partial `.part` file and continues by default, resuming simply restarts the
