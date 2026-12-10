@@ -2,7 +2,8 @@
 
 import configparser
 import os
-import tempfile
+
+from .fileio import atomic_write
 
 
 def config_path():
@@ -52,24 +53,5 @@ class Settings:
             return default
 
     def save(self):
-        """Write the settings atomically so a crash cannot truncate them."""
-        directory = os.path.dirname(self.path)
-        tmp_path = None
-        try:
-            os.makedirs(directory, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(
-                prefix=".settings-", suffix=".ini", dir=directory
-            )
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                self._cp.write(handle)
-            os.replace(tmp_path, self.path)
-            tmp_path = None
-        except OSError:
-            # Settings are a convenience; never fail shutdown over them.
-            pass
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        """Write the settings atomically; never fail shutdown over them."""
+        atomic_write(self.path, self._cp.write)

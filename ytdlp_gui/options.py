@@ -29,7 +29,7 @@ class Options:
     output_dir: str = DEFAULT_OUTPUT_DIR
     template: str = DEFAULT_TEMPLATE
     format_mode: FormatMode = FormatMode.BEST
-    quality: str = "1080p"
+    quality: str = "1080"  # a height from RESOLUTIONS
     audio_format: str = "mp3"
     audio_quality: int = 0
     playlist: bool = False
@@ -48,35 +48,51 @@ class Options:
     embed_chapters: bool = False
 
     def __post_init__(self):
+        """Normalize every field, so the rest of the app can trust them.
+
+        Empty text means "use the default", and stale or hand-edited values
+        fall back to a valid choice.
+        """
         try:
             self.format_mode = FormatMode(self.format_mode)
         except ValueError:
             self.format_mode = FormatMode.BEST
+        # Older versions stored the resolution as e.g. "1080p".
+        self.quality = str(self.quality).strip().removesuffix("p")
+        if self.quality not in RESOLUTIONS:
+            self.quality = Options.quality
+        if self.audio_format not in AUDIO_FORMATS:
+            self.audio_format = Options.audio_format
         if not 0 <= self.audio_quality <= 10:
-            self.audio_quality = 0
-
-    @property
-    def resolved_output_dir(self):
-        return os.path.expanduser(self.output_dir or DEFAULT_OUTPUT_DIR)
+            self.audio_quality = Options.audio_quality
+        self.output_dir = os.path.expanduser(
+            self.output_dir.strip() or DEFAULT_OUTPUT_DIR
+        )
+        self.template = self.template.strip() or DEFAULT_TEMPLATE
+        self.subtitle_langs = self.subtitle_langs.strip() or DEFAULT_SUB_LANGS
 
     @classmethod
     def load(cls, settings):
+        readers = {bool: settings.getbool, int: settings.getint, str: settings.get}
         values = {}
         for field in fields(cls):
-            default = field.default
-            if isinstance(default, bool):
-                read = settings.getbool
-            elif isinstance(default, int):
-                read = settings.getint
-            else:
-                read = settings.get
-            values[field.name] = read(field.name, default)
+            # FormatMode is stored as its int value.
+            kind = int if field.type is FormatMode else field.type
+            values[field.name] = readers[kind](field.name, field.default)
         return cls(**values)
 
     def save(self, settings):
         for field in fields(self):
             value = getattr(self, field.name)
             settings.set(field.name, int(value) if isinstance(value, IntEnum) else value)
+
+    def network_args(self):
+        """Arguments every yt-dlp call needs to reach the site."""
+        args = []
+        for flag, value in (("--cookies", self.cookies), ("--proxy", self.proxy)):
+            if value:
+                args += [flag, value]
+        return args
 
 
 def _audio_quality_arg(audio_format, quality):
@@ -95,19 +111,19 @@ def _audio_quality_arg(audio_format, quality):
 
 
 def build_args(options):
-    """Return the yt-dlp arguments for ``options`` (URL not included).
+    """Return the yt-dlp download arguments for ``options`` (URL not included).
 
     Raises ValueError if the extra arguments cannot be parsed.
     """
     o = options
-    args = ["--newline", "--no-colors"]
+    args = o.network_args()
     if not o.playlist:
         args.append("--no-playlist")
 
     if o.format_mode is FormatMode.BEST:
         args += ["-f", "bv*+ba/b"]
     elif o.format_mode is FormatMode.RESOLUTION:
-        height = o.quality.rstrip("p")
+        height = o.quality
         args += ["-f", f"bv*[height<=?{height}]+ba/b[height<=?{height}]"]
     else:
         args += ["-f", "ba/b", "--extract-audio", "--audio-format", o.audio_format]
@@ -115,15 +131,10 @@ def build_args(options):
         if quality:
             args += ["--audio-quality", quality]
 
-    args += ["-o", os.path.join(o.resolved_output_dir, o.template or DEFAULT_TEMPLATE)]
+    args += ["-o", os.path.join(o.output_dir, o.template)]
 
-    for flag, value in (
-        ("--cookies", o.cookies),
-        ("--proxy", o.proxy),
-        ("--limit-rate", o.rate_limit),
-    ):
-        if value:
-            args += [flag, value]
+    if o.rate_limit:
+        args += ["--limit-rate", o.rate_limit]
     for flag, count in (
         ("--retries", o.retries),
         ("--concurrent-fragments", o.fragments),
@@ -135,7 +146,7 @@ def build_args(options):
         args.append("--write-subs")
         if o.auto_subs:
             args.append("--write-auto-subs")
-        args += ["--sub-langs", o.subtitle_langs or DEFAULT_SUB_LANGS]
+        args += ["--sub-langs", o.subtitle_langs]
         if o.embed_subs:
             args.append("--embed-subs")
     for flag, enabled in (
